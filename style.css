@@ -220,3 +220,7 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .rp-note { font-size: 13px; font-weight: 600; margin: 6px 0; }
 .rp-miss { color: var(--danger); font-size: 12px; }
 @media (max-width: 760px) { .rp-wrap { padding: 16px; } }
+.sess-tbl td { padding: 6px 8px; vertical-align: middle; }
+.sess-tbl input[type=text] { padding: 7px 10px; }
+.sess-tbl input.need { border-color: #e9b9b3; background: #fff8f7; }
+.req-dot { color: var(--danger); }
