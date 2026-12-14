@@ -273,7 +273,7 @@ function viewEdit() {
           <select id="tplSel">${templates.map((t) => `<option value="${t.id}" ${t.id === e.templateId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}<option value="" ${!e.templateId ? "selected" : ""}>직접 구성</option></select>
         </label>
         <label class="field"><span>프로그램명 (설문 제목에 들어감)</span><input type="text" data-f="programName" value="${esc(e.programName)}" placeholder="예: NCS 문제풀이 캠프"></label>
-        <label class="field"><span>대표 강사 (일차별 강사 기본값)</span><input type="text" data-f="instructor" value="${esc(e.instructor)}" placeholder="예: 김규비"></label>
+        <label class="field"><span>대표 강사 (입력하면 아래 일차별 강사 칸에 자동으로 채워져요)</span><input type="text" data-f="instructor" value="${esc(e.instructor)}" placeholder="예: 김규비"></label>
       </div>
       <p class="small muted" style="margin:-4px 0 12px">설문 제목 미리보기: <b id="titlePrev">${esc(surveyTitle(e))}</b></p>
       <label class="field"><span>안내 문구</span><textarea data-f="intro" rows="3">${esc(e.intro)}</textarea></label>
@@ -283,7 +283,7 @@ function viewEdit() {
     <div class="card">
       <h2>2. 강의 일차</h2>
       <div class="gen-box">
-        <div class="small" style="font-weight:700;margin-bottom:8px">시작일과 일수만 넣으면 자동으로 만들어져요</div>
+        <div class="small" style="font-weight:700;margin-bottom:8px">① 시작일과 일수를 넣고 [일차 자동 생성] → ② 아래 표에서 일차마다 강사 이름 확인</div>
         <div class="row">
           <input type="date" id="gStart" value="${iso}" style="width:170px">
           <input type="number" id="gDays" value="3" min="1" max="60" style="width:80px"> <span class="small">일간</span>
@@ -293,7 +293,7 @@ function viewEdit() {
       </div>
       <div id="sessBox"></div>
       <button class="btn small" id="sessAdd">+ 일차 직접 추가</button>
-      <p class="small muted">일차마다 강사를 적어두면 결과보고서의 강사별 만족도가 자동으로 나옵니다. 일차를 비워두면 설문에서 '강의 일차' 질문이 빠집니다 (1회성 특강 등).</p>
+      <p class="small muted">강사가 바뀌는 날은 그 일차의 강사 칸만 고치면 됩니다. 결과보고서의 강사별 만족도가 이 칸으로 계산돼요. 일차를 비워두면 설문에서 '강의 일차' 질문이 빠집니다 (1회성 특강 등).</p>
     </div>
 
     <div class="card">
@@ -350,6 +350,13 @@ function viewEdit() {
 function onEditInput(ev) {
   const t = ev.target;
   if (t.dataset.f && editing) {
+    // 대표 강사를 바꾸면, 비어 있거나 이전 대표 강사와 같은 일차의 강사도 함께 바꿈
+    if (t.dataset.f === "instructor") {
+      const prev = editing.instructor || "";
+      let changed = false;
+      (editing.sessions || []).forEach((d) => { if (!d.instructor || d.instructor === prev) { d.instructor = t.value; changed = true; } });
+      if (changed) renderSessions();
+    }
     editing[t.dataset.f] = t.value;
     if ($("#titlePrev")) $("#titlePrev").textContent = surveyTitle(editing);
   }
@@ -357,14 +364,18 @@ function onEditInput(ev) {
 
 function renderSessions() {
   const box = $("#sessBox"), e = editing;
-  box.innerHTML = e.sessions.map((d, i) => `
-    <div class="mini-row">
-      <input type="text" value="${esc(d.label)}" data-si="${i}" data-k="label" style="flex:2">
-      <input type="text" value="${esc(d.instructor || "")}" data-si="${i}" data-k="instructor" placeholder="강사" style="flex:1">
-      <button class="btn small ghost" data-sup="${i}" title="위로">↑</button>
-      <button class="btn small ghost danger" data-sdel="${i}" title="삭제">✕</button>
-    </div>`).join("") || `<p class="small muted">아직 일차가 없습니다.</p>`;
-  box.oninput = (ev) => { const i = ev.target.dataset.si; if (i != null) e.sessions[i][ev.target.dataset.k] = ev.target.value; };
+  box.innerHTML = e.sessions.length ? `<div class="tbl-wrap sess-tbl" style="max-height:none;margin-bottom:10px"><table class="tbl">
+    <tr><th style="width:56%">일차 · 날짜</th><th>강사 <span class="req-dot">*</span></th><th style="width:90px"></th></tr>
+    ${e.sessions.map((d, i) => `<tr>
+      <td><input type="text" value="${esc(d.label)}" data-si="${i}" data-k="label"></td>
+      <td><input type="text" value="${esc(d.instructor || "")}" data-si="${i}" data-k="instructor" placeholder="강사 이름" class="${d.instructor ? "" : "need"}"></td>
+      <td style="white-space:nowrap"><button class="btn small ghost" data-sup="${i}" title="위로">↑</button><button class="btn small ghost danger" data-sdel="${i}" title="삭제">✕</button></td>
+    </tr>`).join("")}</table></div>` : `<p class="small muted">아직 일차가 없습니다. 위에서 [일차 자동 생성]을 누르면 일차별 날짜와 강사 칸이 나타납니다.</p>`;
+  box.oninput = (ev) => {
+    const i = ev.target.dataset.si; if (i == null) return;
+    e.sessions[i][ev.target.dataset.k] = ev.target.value;
+    if (ev.target.dataset.k === "instructor") ev.target.classList.toggle("need", !ev.target.value.trim());
+  };
   box.onclick = (ev) => {
     const d = ev.target.dataset;
     if (d.sdel != null) { e.sessions.splice(+d.sdel, 1); renderSessions(); }
