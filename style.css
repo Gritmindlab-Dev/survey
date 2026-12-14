@@ -201,3 +201,22 @@ table.tbl { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .comment { background: #f7f9f9; border-radius: 10px; padding: 10px 12px; white-space: pre-wrap; font-size: 14px; }
 .comment .who { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .empty { text-align: center; color: var(--muted); padding: 40px 10px; }
+
+/* 결과보고서 미리보기 */
+.rp-wrap { padding: 32px 40px; }
+.rp { max-width: 760px; margin: 0 auto; font-family: "Malgun Gothic", "Pretendard", sans-serif; }
+.rp h2.rp-h { font-size: 20px; border-left: 8px solid #2d4f9e; padding-left: 10px; margin: 0 0 18px; }
+.rp h3 { font-size: 17px; margin: 22px 0 10px; }
+.rp h4 { font-size: 15px; margin: 22px 0 8px; }
+.rp-t { width: 100%; border-collapse: collapse; font-size: 14px; }
+.rp-t th, .rp-t td { border: 1px solid #555; padding: 6px 8px; text-align: center; vertical-align: middle; }
+.rp-t th { background: #f2dde0; font-weight: 600; }
+.rp-t td.rp-left { text-align: left; line-height: 1.6; }
+.rp-small { width: 230px; flex: 0 0 auto; }
+.rp-q { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.rp-q img { width: 420px; max-width: 100%; }
+.rp-red { color: #e00 !important; font-weight: 700; }
+.rp-blue { color: #1a3fd1; font-weight: 700; }
+.rp-note { font-size: 13px; font-weight: 600; margin: 6px 0; }
+.rp-miss { color: var(--danger); font-size: 12px; }
+@media (max-width: 760px) { .rp-wrap { padding: 16px; } }
