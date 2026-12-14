@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>만족도조사</title>
+<meta name="claude:search" content="교육 프로그램 만족도조사 응답 화면. 참여자가 이름과 학번을 적고 강의 일차를 고른 뒤 5점 척도 문항과 소감을 제출한다. 구글폼과 비슷한 카드형 설문 양식.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app" class="form-wrap"><div class="empty">불러오는 중…</div></div>
+
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+(async function () {
+  const { Store, esc, surveyTitle, ORG_TYPES } = GML;
+  const app = document.getElementById("app");
+  const params = new URLSearchParams(location.search);
+  const sid = params.get("s");
+  const dayParam = parseInt(params.get("d") || "0", 10);
+
+  if (Store.DEMO) document.body.insertAdjacentHTML("afterbegin", '<div class="demo-bar">데모 모드입니다. 응답은 이 브라우저에만 저장됩니다. <a href="admin.html">관리자 화면으로 →</a></div>');
+
+  if (!sid) {
+    app.innerHTML = `<div class="form-head"><div class="band"></div><div class="inner"><h1>${esc(window.COMPANY_NAME || "")} 만족도조사</h1><p>설문 링크가 올바르지 않습니다. 담당자에게 받은 링크로 다시 접속해주세요.</p></div></div>`;
+    return;
+  }
+
+  let s;
+  try { s = await Store.getSurvey(sid); } catch (e) { s = null; console.error(e); }
+  if (!s) {
+    app.innerHTML = `<div class="form-head"><div class="band"></div><div class="inner"><h1>설문을 찾을 수 없습니다</h1><p>링크를 다시 확인해주세요.</p></div></div>`;
+    return;
+  }
+  document.title = surveyTitle(s);
+
+  if (!s.active) {
+    app.innerHTML = `<div class="form-head"><div class="band"></div><div class="inner"><h1>${esc(surveyTitle(s))}</h1><p>응답이 마감된 설문입니다. 참여해주셔서 감사합니다.</p></div></div>`;
+    return;
+  }
+
+  // 번호 매기기: 응답자 정보 → 강의 일차 → 문항
+  let n = 0;
+  const blocks = [];
+  (s.identity || []).forEach((f, i) => {
+    n++;
+    blocks.push(`
+      <div class="q" data-kind="id" data-i="${i}" data-req="${f.required ? 1 : 0}">
+        <div class="ql">${n}. ${esc(f.label)}${f.required ? '<span class="req">*</span>' : ""}</div>
+        <div class="qh"></div>
+        <input type="text" name="id_${i}" placeholder="${esc(f.placeholder || "")}" autocomplete="off">
+        <div class="qe">필수 항목입니다.</div>
+      </div>`);
+  });
+
+  const sessions = s.sessions || [];
+  if (sessions.length) {
+    n++;
+    blocks.push(`
+      <div class="q" data-kind="session" data-req="1">
+        <div class="ql">${n}. 강의 일차와 날짜를 선택해주세요.<span class="req">*</span></div>
+        <div class="qh"></div>
+        <div class="opts">${sessions.map((d, i) => `
+          <label><input type="radio" name="session" value="${esc(d.label)}" ${dayParam === i + 1 ? "checked" : ""}> ${esc(d.label)}</label>`).join("")}
+        </div>
+        <div class="qe">강의 일차를 선택해주세요.</div>
+      </div>`);
+  }
+
+  (s.questions || []).forEach((q) => {
+    n++;
+    let body = "";
+    if (q.type === "scale5") {
+      const lab = { 5: "매우 그렇다", 4: "그렇다", 3: "보통", 2: "아니다", 1: "전혀 아니다" };
+      body = `<div class="scale">${[5, 4, 3, 2, 1].map((v) => `
+        <label><input type="radio" name="${q.id}" value="${v}"><span>${v}<small>${lab[v]}</small></span></label>`).join("")}</div>`;
+    } else if (q.type === "text") {
+      body = `<input type="text" name="${q.id}" autocomplete="off">`;
+    } else if (q.type === "longtext") {
+      body = `<textarea name="${q.id}" rows="4"></textarea>`;
+    } else if (q.type === "choice" || q.type === "multi") {
+      const t = q.type === "choice" ? "radio" : "checkbox";
+      body = `<div class="opts">${(q.options || []).map((o) => `
+        <label><input type="${t}" name="${q.id}" value="${esc(o)}"> ${esc(o)}</label>`).join("")}</div>`;
+    }
+    blocks.push(`
+      <div class="q" data-kind="q" data-qid="${q.id}" data-type="${q.type}" data-req="${q.required ? 1 : 0}">
+        <div class="ql">${n}. ${esc(q.label)}${q.required ? '<span class="req">*</span>' : ""}</div>
+        <div class="qh">${esc(q.help || "")}</div>
+        ${body}
+        <div class="qe">필수 질문입니다.</div>
+      </div>`);
+  });
+
+  app.innerHTML = `
+    <div class="form-head"><div class="band"></div><div class="inner">
+      <span class="pill ${s.orgType}">${esc(ORG_TYPES[s.orgType] || "")}</span>
+      <h1>${esc(surveyTitle(s))}</h1>
+      <p>${esc(s.intro || "")}</p>
+      <div class="req-note">* 표시는 필수 질문입니다.</div>
+    </div></div>
+    <form id="f" novalidate>
+      ${blocks.join("")}
+      <div class="submit-row">
+        <button type="button" class="btn ghost small" id="clear">양식 지우기</button>
+        <button type="submit" class="btn primary" id="go">제출</button>
+      </div>
+    </form>
+    <div class="foot">${esc(window.COMPANY_NAME || "")}</div>`;
+
+  const f = document.getElementById("f");
+  f.addEventListener("input", (e) => e.target.closest(".q")?.classList.remove("err"));
+  f.addEventListener("change", (e) => e.target.closest(".q")?.classList.remove("err"));
+  document.getElementById("clear").onclick = async () => { if (await GML.ask("입력한 내용을 모두 지울까요?", "지우기")) f.reset(); };
+
+  f.onsubmit = async (e) => {
+    e.preventDefault();
+    const identity = {}, answers = {};
+    let session = "", firstErr = null;
+
+    f.querySelectorAll(".q").forEach((el) => {
+      const req = el.dataset.req === "1";
+      let val = "";
+      if (el.dataset.kind === "id") {
+        const i = +el.dataset.i;
+        val = el.querySelector("input").value.trim();
+        identity[s.identity[i].label] = val;
+      } else if (el.dataset.kind === "session") {
+        val = el.querySelector("input:checked")?.value || "";
+        session = val;
+      } else {
+        const qid = el.dataset.qid, type = el.dataset.type;
+        if (type === "scale5") val = el.querySelector("input:checked") ? +el.querySelector("input:checked").value : "";
+        else if (type === "choice") val = el.querySelector("input:checked")?.value || "";
+        else if (type === "multi") val = [...el.querySelectorAll("input:checked")].map((x) => x.value);
+        else val = el.querySelector("input,textarea").value.trim();
+        answers[qid] = val;
+      }
+      const empty = Array.isArray(val) ? !val.length : val === "";
+      if (req && empty) { el.classList.add("err"); firstErr = firstErr || el; }
+    });
+
+    if (firstErr) { firstErr.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
+
+    const btn = document.getElementById("go");
+    btn.disabled = true; btn.textContent = "제출 중…";
+    try {
+      await Store.addResponse({ surveyId: s.id, identity, session, answers });
+      app.innerHTML = `
+        <div class="form-head"><div class="band"></div><div class="inner done">
+          <div class="check">✓</div>
+          <h1>제출이 완료되었습니다</h1>
+          <p>소중한 의견 감사합니다. 남은 강의도 함께 화이팅해요!</p>
+          ${sessions.length > 1 ? `<p style="margin-top:18px"><a href="${location.pathname}?s=${encodeURIComponent(s.id)}">다른 일차 응답하기</a></p>` : ""}
+        </div></div>
+        <div class="foot">${esc(window.COMPANY_NAME || "")}</div>`;
+      window.scrollTo(0, 0);
+    } catch (err) {
+      console.error(err);
+      GML.ask("제출 중 오류가 발생했습니다. 잠시 후 다시 시도해주세요.\n(" + (err.message || err) + ")", "확인");
+      btn.disabled = false; btn.textContent = "제출";
+    }
+  };
+})();
+</script>
+</body>
+</html>
