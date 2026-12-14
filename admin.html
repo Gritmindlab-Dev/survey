@@ -1,0 +1,680 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>만족도조사 관리자</title>
+<meta name="claude:search" content="교육 프로그램 만족도조사 관리자 화면. 고등학교, 대학교, 기관별로 설문을 만들고 시작일과 일수로 강의 일차를 자동 생성하며, 링크와 QR코드를 받고 일차별 결과와 소감을 확인한다. 광고 없는 QR코드 생성기 포함.">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+</head>
+<body>
+<div class="adm-top"><div class="inner">
+  <div class="logo">GRIT<b>·</b>만족도조사</div>
+  <nav class="tabs" id="tabs">
+    <button data-v="list">설문 목록</button>
+    <button data-v="edit">새 설문 만들기</button>
+    <button data-v="results">결과 보기</button>
+    <button data-v="templates">양식 관리</button>
+    <button data-v="qr">QR 만들기</button>
+  </nav>
+  <div class="who" id="who"></div>
+</div></div>
+<main class="adm-main" id="main"><div class="empty">불러오는 중…</div></main>
+<div id="modal"></div>
+
+<script src="config.js"></script>
+<script src="common.js"></script>
+<script>
+const { ask, Store, esc, uid, clone, ORG_TYPES, DEFAULT_IDENTITY, QTYPES, SCALE_HELP, makeSessions, surveyTitle, toast } = GML;
+const $ = (s, r = document) => r.querySelector(s);
+const main = $("#main");
+
+let user = null, view = "list";
+let surveys = [], templates = [];
+let filter = "all";
+let editing = null;      // 편집 중인 설문
+let tplEditing = null;   // 편집 중인 양식
+let qTarget = null;      // 문항 빌더가 편집하는 배열의 소유 객체
+let resultId = null, resultDay = "all", responses = [];
+
+if (Store.DEMO) document.body.insertAdjacentHTML("afterbegin", '<div class="demo-bar">데모 모드입니다 (config.js에 Firebase 설정을 넣으면 실제 운영 모드로 바뀝니다). 데이터는 이 브라우저에만 저장됩니다.</div>');
+
+// ---------------- 공통 유틸 ----------------
+function surveyUrl(id, day) {
+  const u = new URL(window.RESPONSE_PAGE || "index.html", location.href);
+  u.search = ""; u.hash = "";
+  u.searchParams.set("s", id);
+  if (day) u.searchParams.set("d", day);
+  return u.toString();
+}
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch (e) {
+    const t = document.createElement("textarea"); t.value = text; document.body.appendChild(t); t.select();
+    try { document.execCommand("copy"); } catch (_) {} t.remove();
+  }
+  toast("복사했습니다");
+}
+const fmtDate = (ms) => { if (!ms) return ""; const d = new Date(ms); return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`; };
+const fmtTime = (ms) => { const d = new Date(ms); return `${fmtDate(ms)} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`; };
+const tplName = (id) => templates.find((t) => t.id === id)?.name || "직접 구성";
+
+// ---------------- QR ----------------
+function qrCanvas(text, size) {
+  const tmp = document.createElement("div");
+  new QRCode(tmp, { text, width: size, height: size, colorDark: "#000000", colorLight: "#ffffff", correctLevel: QRCode.CorrectLevel.M });
+  return tmp.querySelector("canvas");
+}
+function qrImage(text, size, caption) {
+  const c = qrCanvas(text, size);
+  const pad = Math.round(size * 0.08);
+  const capH = caption ? Math.round(size * 0.16) : 0;
+  const out = document.createElement("canvas");
+  out.width = size + pad * 2; out.height = size + pad * 2 + capH;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, out.width, out.height);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(c, pad, pad, size, size);
+  if (caption) {
+    let fs = Math.round(size * 0.065);
+    ctx.fillStyle = "#1d2326"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    do { ctx.font = `700 ${fs}px Pretendard, "Malgun Gothic", sans-serif`; fs--; } while (ctx.measureText(caption).width > out.width - pad * 2 && fs > 8);
+    ctx.fillText(caption, out.width / 2, size + pad + capH * 0.5);
+  }
+  return out;
+}
+function downloadCanvas(canvas, name) {
+  const a = document.createElement("a");
+  a.href = canvas.toDataURL("image/png");
+  a.download = name.replace(/[^\w가-힣 .-]/g, "").trim() + ".png";
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// ---------------- 라우팅 ----------------
+document.getElementById("tabs").onclick = (e) => {
+  const v = e.target.dataset.v; if (!v) return;
+  if (v === "edit") return startNew();
+  go(v);
+};
+function go(v) {
+  view = v;
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.v === (v === "tplEdit" ? "templates" : v)));
+  render();
+  window.scrollTo(0, 0);
+}
+async function reload() {
+  [surveys, templates] = await Promise.all([Store.listSurveys(), Store.listTemplates()]);
+}
+function render() {
+  ({ list: viewList, edit: viewEdit, results: viewResults, templates: viewTemplates, tplEdit: viewTplEdit, qr: viewQR })[view]();
+}
+
+// ---------------- 로그인 ----------------
+Store.onAuth(async (u) => {
+  user = u;
+  const who = $("#who");
+  if (!u) {
+    who.textContent = "";
+    main.innerHTML = `<form class="card login" id="loginForm"><h2>관리자 로그인</h2><p class="muted small">그릿마인드랩 직원 계정으로 로그인하세요.</p>
+      <input type="email" id="loginEmail" placeholder="이메일" autocomplete="username" style="margin-bottom:8px">
+      <input type="password" id="loginPw" placeholder="비밀번호" autocomplete="current-password" style="margin-bottom:12px">
+      <button class="btn primary" style="width:100%">로그인</button>
+      <p class="small" id="loginErr" style="color:var(--danger);min-height:18px;margin:8px 0 0"></p></form>`;
+    $("#loginForm").onsubmit = async (ev) => {
+      ev.preventDefault();
+      $("#loginErr").textContent = "";
+      try { await Store.signIn($("#loginEmail").value.trim(), $("#loginPw").value); }
+      catch (e) { $("#loginErr").textContent = "로그인 실패: 이메일/비밀번호를 확인해주세요."; }
+    };
+    return;
+  }
+  if (!Store.isAdmin(u)) {
+    main.innerHTML = `<div class="card login"><h2>접근 권한이 없습니다</h2><p class="muted small">${esc(u.email)} 계정은 관리자로 등록되어 있지 않습니다.</p><button class="btn" id="gout">로그아웃</button></div>`;
+    $("#gout").onclick = () => Store.signOut();
+    return;
+  }
+  who.innerHTML = `${esc(u.email)} ${u.demo ? "" : '<button class="btn small ghost" id="gout">로그아웃</button>'}`;
+  if ($("#gout")) $("#gout").onclick = () => Store.signOut();
+  try { await reload(); } catch (e) { main.innerHTML = `<div class="card">데이터를 불러오지 못했습니다: ${esc(e.message)}</div>`; return; }
+  go("list");
+});
+
+// =====================================================
+//  설문 목록
+// =====================================================
+function viewList() {
+  const list = surveys.filter((s) => filter === "all" || s.orgType === filter);
+  main.innerHTML = `
+    <div class="page-title"><h1>설문 목록</h1><button class="btn primary" id="new">+ 새 설문 만들기</button></div>
+    <div class="filters" id="flt">
+      ${[["all", "전체"], ...Object.entries(ORG_TYPES)].map(([k, v]) => `<button data-k="${k}" class="${filter === k ? "on" : ""}">${v} ${k === "all" ? surveys.length : surveys.filter((s) => s.orgType === k).length}</button>`).join("")}
+    </div>
+    <div class="s-list">
+      ${list.length ? list.map((s) => `
+        <div class="s-item">
+          <div class="grow">
+            <span class="pill ${s.orgType}">${ORG_TYPES[s.orgType] || ""}</span>
+            <span class="pill ${s.active ? "" : "off"}">${s.active ? "응답 받는 중" : "마감"}</span>
+            <div class="t">${esc(surveyTitle(s))}</div>
+            <div class="meta">${esc(tplName(s.templateId))} · 강의 ${(s.sessions || []).length}일차 ${s.sessions?.length ? `(${esc(s.sessions[0].label.split(" - ")[1] || "")} ~ ${esc(s.sessions[s.sessions.length - 1].label.split(" - ")[1] || "")})` : ""}${s.instructor ? " · 강사 " + esc(s.instructor) : ""} · 생성 ${fmtDate(s.createdAt)}</div>
+          </div>
+          <div class="acts">
+            <button class="btn small primary" data-a="share" data-id="${s.id}">링크·QR</button>
+            <button class="btn small" data-a="results" data-id="${s.id}">결과</button>
+            <button class="btn small" data-a="edit" data-id="${s.id}">수정</button>
+            <button class="btn small" data-a="dup" data-id="${s.id}">복제</button>
+            <button class="btn small" data-a="toggle" data-id="${s.id}">${s.active ? "마감하기" : "다시 열기"}</button>
+            <button class="btn small danger" data-a="del" data-id="${s.id}">삭제</button>
+          </div>
+        </div>`).join("") : `<div class="card empty">아직 설문이 없습니다. <b>새 설문 만들기</b>로 시작하세요.</div>`}
+    </div>`;
+  $("#new").onclick = startNew;
+  $("#flt").onclick = (e) => { if (e.target.dataset.k) { filter = e.target.dataset.k; viewList(); } };
+  main.querySelector(".s-list").onclick = async (e) => {
+    const b = e.target.closest("button[data-a]"); if (!b) return;
+    const s = surveys.find((x) => x.id === b.dataset.id);
+    const a = b.dataset.a;
+    if (a === "share") openShare(s);
+    if (a === "results") { resultId = s.id; resultDay = "all"; go("results"); }
+    if (a === "edit") { editing = clone(s); go("edit"); }
+    if (a === "dup") {
+      editing = clone(s); delete editing.id; delete editing.createdAt;
+      editing.sessions = []; editing.active = true; editing.orgName = "";
+      toast("복제했습니다. 기관명과 강의 일차만 바꿔서 저장하세요");
+      go("edit");
+    }
+    if (a === "toggle") { s.active = !s.active; await Store.saveSurvey(s); toast(s.active ? "응답을 다시 받습니다" : "마감했습니다"); viewList(); }
+    if (a === "del") {
+      if (!(await ask(`'${surveyTitle(s)}' 설문과 모든 응답을 삭제할까요?\n삭제하면 되돌릴 수 없습니다.`, "삭제", true))) return;
+      await Store.deleteSurvey(s.id); await reload(); toast("삭제했습니다"); viewList();
+    }
+  };
+}
+
+// ---------------- 링크·QR 모달 ----------------
+function openShare(s) {
+  const m = $("#modal");
+  const sessions = s.sessions || [];
+  let curUrl = surveyUrl(s.id), curCap = surveyTitle(s);
+  m.innerHTML = `
+    <div class="modal-bg" id="mbg"><div class="modal">
+      <h2>${esc(surveyTitle(s))}</h2>
+      <p class="muted small" style="margin-top:0">링크를 카카오톡으로 보내거나, QR을 PPT 마지막 장에 넣어 띄워주세요.</p>
+      <h3 style="font-size:14px;margin:16px 0 6px">전체 링크 (학생이 일차를 직접 선택)</h3>
+      <div class="link-box"><input type="text" readonly value="${esc(surveyUrl(s.id))}"><button class="btn small" data-copy="${esc(surveyUrl(s.id))}">복사</button><button class="btn small" data-qr="0">QR</button></div>
+      ${sessions.length ? `<h3 style="font-size:14px;margin:16px 0 6px">일차별 링크 (해당 일차가 미리 선택됨)</h3>
+      <div class="day-links">${sessions.map((d, i) => `
+        <div class="row"><span class="small grow">${esc(d.label)}</span><button class="btn small" data-copy="${esc(surveyUrl(s.id, i + 1))}">복사</button><button class="btn small" data-qr="${i + 1}">QR</button></div>`).join("")}</div>` : ""}
+      <h3 style="font-size:14px;margin:18px 0 8px" id="qrTitle">QR 코드</h3>
+      <div class="qr-box">
+        <div class="qr-canvas" id="qrHere"></div>
+        <div class="grow" style="min-width:180px">
+          <label class="field"><span>QR 아래 문구 (비우면 문구 없음)</span><input type="text" id="qrCap" value="${esc(curCap)}"></label>
+          <button class="btn primary" id="qrDown">PNG 다운로드</button>
+          <p class="muted small">고해상도(1024px)로 저장됩니다.</p>
+        </div>
+      </div>
+      <div style="text-align:right;margin-top:16px"><a class="btn small" href="${esc(surveyUrl(s.id))}" target="${Store.DEMO ? "_self" : "_blank"}">응답 화면 열기</a> <button class="btn small" id="mclose">닫기</button></div>
+    </div></div>`;
+  const draw = () => {
+    const el = $("#qrHere"); el.innerHTML = "";
+    const c = qrImage(curUrl, 200, $("#qrCap").value.trim()); el.appendChild(c);
+  };
+  draw();
+  $("#qrCap").oninput = draw;
+  $("#qrDown").onclick = () => downloadCanvas(qrImage(curUrl, 1024, $("#qrCap").value.trim()), $("#qrCap").value.trim() || "QR");
+  $("#mclose").onclick = () => (m.innerHTML = "");
+  $("#mbg").onclick = (e) => {
+    if (e.target.id === "mbg") m.innerHTML = "";
+    const c = e.target.closest("[data-copy]"); if (c) copy(c.dataset.copy);
+    const q = e.target.closest("[data-qr]");
+    if (q) {
+      const i = +q.dataset.qr;
+      curUrl = surveyUrl(s.id, i || undefined);
+      $("#qrCap").value = i ? `${surveyTitle(s)} ${sessions[i - 1].label.split(" - ")[0]}` : surveyTitle(s);
+      $("#qrTitle").textContent = i ? `QR 코드 (${sessions[i - 1].label})` : "QR 코드";
+      draw();
+    }
+  };
+}
+
+// =====================================================
+//  설문 만들기 / 수정
+// =====================================================
+function startNew() {
+  const t = templates[0];
+  editing = {
+    orgType: "high", orgName: "", templateId: t?.id || "", programName: t?.name || "",
+    instructor: "", intro: t?.intro || "", identity: clone(DEFAULT_IDENTITY.high),
+    sessions: [], questions: clone(t?.questions || []), active: true,
+  };
+  go("edit");
+}
+
+function viewEdit() {
+  if (!editing) return startNew();
+  qTarget = editing;
+  const e = editing;
+  const today = new Date(); const iso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+  main.innerHTML = `
+    <div class="page-title"><h1>${e.id ? "설문 수정" : "새 설문 만들기"}</h1></div>
+
+    <div class="card">
+      <h2>1. 기본 정보</h2>
+      <label class="field"><span>기관 유형</span>
+        <div class="seg" id="orgSeg">${Object.entries(ORG_TYPES).map(([k, v]) => `<button type="button" data-k="${k}" class="${e.orgType === k ? "on" : ""}">${v}</button>`).join("")}</div>
+      </label>
+      <div class="grid2">
+        <label class="field"><span>기관명</span><input type="text" data-f="orgName" value="${esc(e.orgName)}" placeholder="예: 한빛고등학교, 덕성여자대학교"></label>
+        <label class="field"><span>프로그램 양식</span>
+          <select id="tplSel">${templates.map((t) => `<option value="${t.id}" ${t.id === e.templateId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}<option value="" ${!e.templateId ? "selected" : ""}>직접 구성</option></select>
+        </label>
+        <label class="field"><span>프로그램명 (설문 제목에 들어감)</span><input type="text" data-f="programName" value="${esc(e.programName)}" placeholder="예: NCS 문제풀이 캠프"></label>
+        <label class="field"><span>담당 강사 (선택, 관리용)</span><input type="text" data-f="instructor" value="${esc(e.instructor)}" placeholder="예: 김규비"></label>
+      </div>
+      <p class="small muted" style="margin:-4px 0 12px">설문 제목 미리보기: <b id="titlePrev">${esc(surveyTitle(e))}</b></p>
+      <label class="field"><span>안내 문구</span><textarea data-f="intro" rows="3">${esc(e.intro)}</textarea></label>
+      <label class="row small" style="gap:6px"><input type="checkbox" id="active" ${e.active ? "checked" : ""}> 응답 받기 (끄면 '마감된 설문'으로 표시)</label>
+    </div>
+
+    <div class="card">
+      <h2>2. 강의 일차</h2>
+      <div class="gen-box">
+        <div class="small" style="font-weight:700;margin-bottom:8px">시작일과 일수만 넣으면 자동으로 만들어져요</div>
+        <div class="row">
+          <input type="date" id="gStart" value="${iso}" style="width:170px">
+          <input type="number" id="gDays" value="3" min="1" max="60" style="width:80px"> <span class="small">일간</span>
+          <label class="row small" style="gap:4px"><input type="checkbox" id="gSkip" checked> 주말 제외</label>
+          <button class="btn primary small" id="gGo">일차 자동 생성</button>
+        </div>
+      </div>
+      <div id="sessBox"></div>
+      <button class="btn small" id="sessAdd">+ 일차 직접 추가</button>
+      <p class="small muted">일차를 비워두면 설문에서 '강의 일차' 질문이 빠집니다 (1회성 특강 등).</p>
+    </div>
+
+    <div class="card">
+      <h2>3. 응답자 정보</h2>
+      <p class="small muted" style="margin-top:-6px">기관 유형을 바꾸면 기본값(고등학교: 이름, 학번 / 대학교: 이름, 학과, 학번 / 기관: 이름, 소속)으로 바뀝니다.</p>
+      <div id="idBox"></div>
+      <button class="btn small" id="idAdd">+ 항목 추가</button>
+    </div>
+
+    <div class="card">
+      <h2>4. 문항 <span class="small muted" style="font-weight:500">이 설문에만 적용됩니다 (양식 원본은 그대로)</span></h2>
+      <div id="qbBox"></div>
+    </div>
+
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" id="cancel">취소</button>
+      <a class="btn" id="preview" ${e.id ? `href="${esc(surveyUrl(e.id))}" target="${Store.DEMO ? "_self" : "_blank"}"` : 'style="display:none"'}>응답 화면 보기</a>
+      <button class="btn primary" id="save">저장하고 링크 받기</button>
+    </div>`;
+
+  renderSessions(); renderIdentity(); renderQB();
+
+  main.addEventListener("input", onEditInput);
+  $("#orgSeg").onclick = (ev) => {
+    const k = ev.target.dataset.k; if (!k) return;
+    e.orgType = k; e.identity = clone(DEFAULT_IDENTITY[k]);
+    $("#orgSeg").querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.k === k));
+    renderIdentity();
+  };
+  $("#tplSel").onchange = async (ev) => {
+    const t = templates.find((x) => x.id === ev.target.value);
+    if (e.questions.length && !(await ask("양식을 바꾸면 아래 문항이 새 양식으로 바뀝니다. 계속할까요?", "바꾸기"))) { ev.target.value = e.templateId; return; }
+    e.templateId = ev.target.value;
+    if (t) { e.questions = clone(t.questions); e.programName = t.name; e.intro = t.intro || e.intro; }
+    else e.questions = [];
+    main.querySelector('[data-f="programName"]').value = e.programName;
+    main.querySelector('[data-f="intro"]').value = e.intro;
+    $("#titlePrev").textContent = surveyTitle(e);
+    renderQB();
+  };
+  $("#active").onchange = (ev) => (e.active = ev.target.checked);
+  $("#gGo").onclick = async () => {
+    const list = makeSessions($("#gStart").value, +$("#gDays").value, $("#gSkip").checked);
+    if (!list.length) return toast("시작일과 일수를 확인하세요");
+    if (e.sessions.length && !(await ask("기존 일차를 새로 만든 일차로 바꿀까요?", "바꾸기"))) return;
+    e.sessions = list; renderSessions(); toast(`${list.length}개 일차를 만들었습니다`);
+  };
+  $("#sessAdd").onclick = () => { e.sessions.push({ id: uid("d"), label: `${e.sessions.length + 1}일차 - ` }); renderSessions(); };
+  $("#idAdd").onclick = () => { e.identity.push({ label: "", placeholder: "", required: false }); renderIdentity(); };
+  $("#cancel").onclick = () => { main.removeEventListener("input", onEditInput); editing = null; go("list"); };
+  $("#save").onclick = saveSurvey;
+}
+
+function onEditInput(ev) {
+  const t = ev.target;
+  if (t.dataset.f && editing) {
+    editing[t.dataset.f] = t.value;
+    if ($("#titlePrev")) $("#titlePrev").textContent = surveyTitle(editing);
+  }
+}
+
+function renderSessions() {
+  const box = $("#sessBox"), e = editing;
+  box.innerHTML = e.sessions.map((d, i) => `
+    <div class="mini-row">
+      <input type="text" value="${esc(d.label)}" data-si="${i}">
+      <button class="btn small ghost" data-sup="${i}" title="위로">↑</button>
+      <button class="btn small ghost danger" data-sdel="${i}" title="삭제">✕</button>
+    </div>`).join("") || `<p class="small muted">아직 일차가 없습니다.</p>`;
+  box.oninput = (ev) => { const i = ev.target.dataset.si; if (i != null) e.sessions[i].label = ev.target.value; };
+  box.onclick = (ev) => {
+    const d = ev.target.dataset;
+    if (d.sdel != null) { e.sessions.splice(+d.sdel, 1); renderSessions(); }
+    if (d.sup != null && +d.sup > 0) { const i = +d.sup; [e.sessions[i - 1], e.sessions[i]] = [e.sessions[i], e.sessions[i - 1]]; renderSessions(); }
+  };
+}
+
+function renderIdentity() {
+  const box = $("#idBox"), e = editing;
+  box.innerHTML = e.identity.map((f, i) => `
+    <div class="mini-row">
+      <input type="text" value="${esc(f.label)}" data-ii="${i}" data-k="label" placeholder="항목명 (예: 이름)" style="flex:1">
+      <input type="text" value="${esc(f.placeholder || "")}" data-ii="${i}" data-k="placeholder" placeholder="입력 예시 (선택)" style="flex:1">
+      <label class="chk"><input type="checkbox" data-ii="${i}" data-k="required" ${f.required ? "checked" : ""}> 필수</label>
+      <button class="btn small ghost danger" data-idel="${i}">✕</button>
+    </div>`).join("") || `<p class="small muted">응답자 정보를 받지 않습니다 (익명 설문).</p>`;
+  box.oninput = box.onchange = (ev) => {
+    const t = ev.target, i = t.dataset.ii; if (i == null) return;
+    e.identity[i][t.dataset.k] = t.type === "checkbox" ? t.checked : t.value;
+  };
+  box.onclick = (ev) => { const i = ev.target.dataset.idel; if (i != null) { e.identity.splice(+i, 1); renderIdentity(); } };
+}
+
+async function saveSurvey() {
+  const e = editing;
+  if (!e.orgName.trim()) return toast("기관명을 입력하세요");
+  if (!e.programName.trim()) return toast("프로그램명을 입력하세요");
+  if (!e.questions.length) return toast("문항을 1개 이상 넣어주세요");
+  if (e.questions.some((q) => !q.label.trim())) return toast("비어 있는 문항이 있습니다");
+  e.identity = e.identity.filter((f) => f.label.trim());
+  e.sessions = e.sessions.filter((d) => d.label.trim());
+  const btn = $("#save"); btn.disabled = true;
+  try {
+    const id = await Store.saveSurvey(e);
+    e.id = id;
+    main.removeEventListener("input", onEditInput);
+    await reload();
+    const saved = surveys.find((s) => s.id === id);
+    editing = null; go("list");
+    toast("저장했습니다");
+    openShare(saved);
+  } catch (err) { ask("저장 실패: " + err.message, "확인"); btn.disabled = false; }
+}
+
+// ---------------- 문항 빌더 (설문/양식 공용) ----------------
+function renderQB() {
+  const box = $("#qbBox"), qs = qTarget.questions;
+  box.innerHTML = qs.map((q, i) => `
+    <div class="qb">
+      <div class="qb-head">
+        <span class="num">${i + 1}</span>
+        <select data-qi="${i}" data-k="type">${Object.entries(QTYPES).map(([k, v]) => `<option value="${k}" ${q.type === k ? "selected" : ""}>${v}</option>`).join("")}</select>
+        <label class="chk small muted row" style="gap:4px"><input type="checkbox" data-qi="${i}" data-k="required" ${q.required ? "checked" : ""}> 필수</label>
+        <div class="qb-tools">
+          <button class="btn small ghost" data-qmv="${i}" data-dir="-1" title="위로">↑</button>
+          <button class="btn small ghost" data-qmv="${i}" data-dir="1" title="아래로">↓</button>
+          <button class="btn small ghost" data-qcp="${i}" title="복사">⧉</button>
+          <button class="btn small ghost danger" data-qdel="${i}" title="삭제">✕</button>
+        </div>
+      </div>
+      <input type="text" data-qi="${i}" data-k="label" value="${esc(q.label)}" placeholder="질문을 입력하세요" style="font-weight:600;margin-bottom:8px">
+      <input type="text" data-qi="${i}" data-k="help" value="${esc(q.help || "")}" placeholder="설명 (선택)" class="small">
+      ${q.type === "choice" || q.type === "multi" ? `<textarea data-qi="${i}" data-k="options" placeholder="보기를 한 줄에 하나씩" style="margin-top:8px">${esc((q.options || []).join("\n"))}</textarea>` : ""}
+    </div>`).join("") + `
+    <div class="row">
+      <button class="btn small" data-qadd="scale5">+ 5점 척도</button>
+      <button class="btn small" data-qadd="longtext">+ 서술형</button>
+      <button class="btn small" data-qadd="text">+ 단답형</button>
+      <button class="btn small" data-qadd="choice">+ 객관식</button>
+    </div>`;
+
+  box.oninput = (ev) => {
+    const t = ev.target, i = t.dataset.qi; if (i == null || t.dataset.k === "type" || t.type === "checkbox") return;
+    if (t.dataset.k === "options") qs[i].options = t.value.split("\n").map((x) => x.trim()).filter(Boolean);
+    else qs[i][t.dataset.k] = t.value;
+  };
+  box.onchange = (ev) => {
+    const t = ev.target, i = t.dataset.qi; if (i == null) return;
+    if (t.dataset.k === "required") qs[i].required = t.checked;
+    if (t.dataset.k === "type") {
+      const q = qs[i]; q.type = t.value;
+      if (q.type === "scale5" && !q.help) q.help = SCALE_HELP;
+      if (q.type !== "scale5" && q.help === SCALE_HELP) q.help = "";
+      if ((q.type === "choice" || q.type === "multi") && !(q.options || []).length) q.options = ["보기 1", "보기 2"];
+      renderQB();
+    }
+  };
+  box.onclick = async (ev) => {
+    const d = ev.target.dataset;
+    if (d.qadd) {
+      const q = { id: uid("q"), type: d.qadd, label: "", help: d.qadd === "scale5" ? SCALE_HELP : "", required: d.qadd === "scale5" };
+      if (d.qadd === "choice") q.options = ["보기 1", "보기 2"];
+      qs.push(q); renderQB();
+      box.querySelectorAll('input[data-k="label"]')[qs.length - 1]?.focus();
+    }
+    if (d.qdel != null) { if (await ask("이 문항을 삭제할까요?", "삭제", true)) { qs.splice(+d.qdel, 1); renderQB(); } }
+    if (d.qcp != null) { const c = clone(qs[+d.qcp]); c.id = uid("q"); qs.splice(+d.qcp + 1, 0, c); renderQB(); }
+    if (d.qmv != null) {
+      const i = +d.qmv, j = i + +d.dir; if (j < 0 || j >= qs.length) return;
+      [qs[i], qs[j]] = [qs[j], qs[i]]; renderQB();
+    }
+  };
+}
+
+// =====================================================
+//  결과 보기
+// =====================================================
+async function viewResults() {
+  if (!surveys.length) { main.innerHTML = `<div class="page-title"><h1>결과 보기</h1></div><div class="card empty">설문이 없습니다.</div>`; return; }
+  if (!resultId || !surveys.find((s) => s.id === resultId)) resultId = surveys[0].id;
+  const s = surveys.find((x) => x.id === resultId);
+  main.innerHTML = `
+    <div class="page-title"><h1>결과 보기</h1></div>
+    <div class="card" style="padding:14px 16px">
+      <select id="rSel">${surveys.map((x) => `<option value="${x.id}" ${x.id === resultId ? "selected" : ""}>[${ORG_TYPES[x.orgType]}] ${esc(surveyTitle(x))}</option>`).join("")}</select>
+    </div>
+    <div id="rBody"><div class="empty">불러오는 중…</div></div>`;
+  $("#rSel").onchange = (e) => { resultId = e.target.value; resultDay = "all"; viewResults(); };
+  try { responses = await Store.listResponses(resultId); }
+  catch (e) { $("#rBody").innerHTML = `<div class="card">응답을 불러오지 못했습니다: ${esc(e.message)}</div>`; return; }
+  renderResultBody(s);
+}
+
+const avg = (arr) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : null);
+const f2 = (v) => (v == null ? "-" : v.toFixed(2));
+
+function renderResultBody(s) {
+  const body = $("#rBody");
+  const sessions = s.sessions || [];
+  const rs = resultDay === "all" ? responses : responses.filter((r) => r.session === resultDay);
+  const scaleQs = s.questions.filter((q) => q.type === "scale5");
+  const choiceQs = s.questions.filter((q) => q.type === "choice" || q.type === "multi");
+  const textQs = s.questions.filter((q) => q.type === "text" || q.type === "longtext");
+  const nums = (list, q) => list.map((r) => r.answers?.[q.id]).filter((v) => typeof v === "number");
+  const allScale = rs.flatMap((r) => scaleQs.map((q) => r.answers?.[q.id]).filter((v) => typeof v === "number"));
+  const idLabels = (s.identity || []).map((f) => f.label);
+  const whoOf = (r) => idLabels.map((l) => r.identity?.[l]).filter(Boolean).join(" · ");
+
+  body.innerHTML = `
+    ${sessions.length ? `<div class="filters" id="dayF">
+      <button data-d="all" class="${resultDay === "all" ? "on" : ""}">전체 ${responses.length}</button>
+      ${sessions.map((d) => `<button data-d="${esc(d.label)}" class="${resultDay === d.label ? "on" : ""}">${esc(d.label.split(" - ")[0])} ${responses.filter((r) => r.session === d.label).length}</button>`).join("")}
+    </div>` : ""}
+
+    <div class="stats">
+      <div class="stat"><div class="k">응답 수</div><div class="v">${rs.length}<small>명</small></div></div>
+      <div class="stat"><div class="k">척도 문항 전체 평균</div><div class="v">${f2(avg(allScale))}<small> / 5</small></div></div>
+      ${scaleQs.map((q, i) => `<div class="stat"><div class="k" title="${esc(q.label)}">문항 ${s.questions.indexOf(q) + 1} 평균</div><div class="v">${f2(avg(nums(rs, q)))}<small> / 5</small></div></div>`).join("")}
+    </div>
+
+    ${scaleQs.length ? `<div class="card">
+      <h2>척도 문항 결과 ${resultDay === "all" ? "" : `<span class="pill">${esc(resultDay)}</span>`}</h2>
+      <div class="tbl-wrap" style="max-height:none"><table class="tbl">
+        <tr><th>문항</th><th class="n">평균</th><th style="width:22%"></th>${[5, 4, 3, 2, 1].map((v) => `<th class="n">${v}점</th>`).join("")}</tr>
+        ${scaleQs.map((q) => { const ns = nums(rs, q), a = avg(ns); return `<tr>
+          <td>${esc(q.label)}</td><td class="n"><b>${f2(a)}</b></td>
+          <td><div class="bar"><i style="width:${a ? (a / 5) * 100 : 0}%"></i></div></td>
+          ${[5, 4, 3, 2, 1].map((v) => `<td class="n">${ns.filter((x) => x === v).length}</td>`).join("")}</tr>`; }).join("")}
+      </table></div>
+      ${sessions.length > 1 && resultDay === "all" ? `
+      <h3>일차별 평균</h3>
+      <div class="tbl-wrap" style="max-height:none"><table class="tbl">
+        <tr><th>일차</th><th class="n">응답</th>${scaleQs.map((q) => `<th class="n" title="${esc(q.label)}">문항 ${s.questions.indexOf(q) + 1}</th>`).join("")}<th class="n">전체</th></tr>
+        ${sessions.map((d) => { const list = responses.filter((r) => r.session === d.label); const all = list.flatMap((r) => scaleQs.map((q) => r.answers?.[q.id]).filter((v) => typeof v === "number")); return `<tr>
+          <td>${esc(d.label)}</td><td class="n">${list.length}</td>${scaleQs.map((q) => `<td class="n">${f2(avg(nums(list, q)))}</td>`).join("")}<td class="n"><b>${f2(avg(all))}</b></td></tr>`; }).join("")}
+      </table></div>` : ""}
+    </div>` : ""}
+
+    ${choiceQs.map((q) => { const counts = {}; (q.options || []).forEach((o) => (counts[o] = 0)); rs.forEach((r) => { const v = r.answers?.[q.id]; (Array.isArray(v) ? v : v ? [v] : []).forEach((x) => (counts[x] = (counts[x] || 0) + 1)); }); const max = Math.max(1, ...Object.values(counts)); return `
+      <div class="card"><h2>${esc(q.label)}</h2>
+        ${Object.entries(counts).map(([o, c]) => `<div class="row" style="margin-bottom:6px"><span style="width:40%" class="small">${esc(o)}</span><div class="bar grow"><i style="width:${(c / max) * 100}%"></i></div><span class="small" style="width:40px;text-align:right">${c}</span></div>`).join("")}
+      </div>`; }).join("")}
+
+    ${textQs.map((q) => { const list = rs.filter((r) => (r.answers?.[q.id] || "").trim()); return `
+      <div class="card"><h2>${esc(q.label)} <span class="small muted">${list.length}건</span></h2>
+        <div class="comments">${list.map((r) => `<div class="comment"><div class="who">${esc(whoOf(r))}${r.session ? " · " + esc(r.session.split(" - ")[0]) : ""}</div>${esc(r.answers[q.id])}</div>`).join("") || '<p class="muted small">응답이 없습니다.</p>'}</div>
+      </div>`; }).join("")}
+
+    <div class="card">
+      <div class="row" style="margin-bottom:12px"><h2 style="margin:0" class="grow">전체 응답</h2>
+        <button class="btn small primary" id="csv">엑셀(CSV) 다운로드</button>
+      </div>
+      ${rs.length ? `<div class="tbl-wrap"><table class="tbl">
+        <tr><th>제출시각</th>${idLabels.map((l) => `<th>${esc(l)}</th>`).join("")}${sessions.length ? "<th>강의 일차</th>" : ""}${s.questions.map((q, i) => `<th title="${esc(q.label)}">${i + 1}</th>`).join("")}<th></th></tr>
+        ${rs.map((r) => `<tr>
+          <td>${fmtTime(r.createdAt)}</td>${idLabels.map((l) => `<td>${esc(r.identity?.[l] || "")}</td>`).join("")}
+          ${sessions.length ? `<td>${esc((r.session || "").split(" - ")[0])}</td>` : ""}
+          ${s.questions.map((q) => { const v = r.answers?.[q.id]; const t = Array.isArray(v) ? v.join(", ") : v ?? ""; return `<td ${typeof v === "number" ? 'class="n"' : ""}>${esc(String(t).length > 40 ? String(t).slice(0, 40) + "…" : t)}</td>`; }).join("")}
+          <td><button class="btn small ghost danger" data-rdel="${r.id}">삭제</button></td></tr>`).join("")}
+      </table></div>` : '<div class="empty">아직 응답이 없습니다.</div>'}
+    </div>`;
+
+  $("#dayF") && ($("#dayF").onclick = (e) => { if (e.target.dataset.d) { resultDay = e.target.dataset.d; renderResultBody(s); } });
+  $("#csv").onclick = () => downloadCSV(s, rs);
+  body.onclick = async (e) => {
+    const id = e.target.dataset.rdel; if (!id) return;
+    if (!(await ask("이 응답을 삭제할까요?", "삭제", true))) return;
+    await Store.deleteResponse(id); responses = responses.filter((r) => r.id !== id); renderResultBody(s); toast("삭제했습니다");
+  };
+}
+
+function downloadCSV(s, rs) {
+  const idLabels = (s.identity || []).map((f) => f.label);
+  const head = ["제출시각", ...idLabels, ...(s.sessions?.length ? ["강의 일차"] : []), ...s.questions.map((q, i) => `${i + 1}. ${q.label}`)];
+  const rows = rs.map((r) => [
+    fmtTime(r.createdAt), ...idLabels.map((l) => r.identity?.[l] || ""),
+    ...(s.sessions?.length ? [r.session || ""] : []),
+    ...s.questions.map((q) => { const v = r.answers?.[q.id]; return Array.isArray(v) ? v.join(", ") : v ?? ""; }),
+  ]);
+  const csv = [head, ...rows].map((row) => row.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${surveyTitle(s)}${resultDay !== "all" ? "_" + resultDay.split(" - ")[0] : ""}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+// =====================================================
+//  양식 관리
+// =====================================================
+function viewTemplates() {
+  main.innerHTML = `
+    <div class="page-title"><h1>양식 관리</h1><button class="btn primary" id="tNew">+ 새 양식</button></div>
+    <p class="muted small" style="margin-top:-8px">프로그램 종류별 기본 문항입니다. 설문을 만들 때 양식을 고르면 문항이 자동으로 채워집니다. 양식을 고쳐도 이미 만든 설문은 바뀌지 않습니다.</p>
+    <div class="s-list">${templates.map((t) => `
+      <div class="s-item">
+        <div class="grow"><div class="t">${esc(t.name)}</div>
+          <div class="meta">문항 ${t.questions.length}개 · 사용 중인 설문 ${surveys.filter((s) => s.templateId === t.id).length}개</div>
+          <div class="meta" style="margin-top:4px">${t.questions.slice(0, 3).map((q) => esc(q.label)).join(" / ")}${t.questions.length > 3 ? " …" : ""}</div>
+        </div>
+        <div class="acts">
+          <button class="btn small" data-a="edit" data-id="${t.id}">수정</button>
+          <button class="btn small" data-a="dup" data-id="${t.id}">복제</button>
+          <button class="btn small danger" data-a="del" data-id="${t.id}">삭제</button>
+        </div>
+      </div>`).join("") || '<div class="card empty">양식이 없습니다.</div>'}</div>`;
+  $("#tNew").onclick = () => { tplEditing = { name: "", intro: "프로그램에 참여해주셔서 감사합니다.\n만족도 조사도 잘 부탁드립니다:D", questions: [{ id: uid("q"), type: "scale5", label: "해당 강의에 전반적으로 만족하셨습니까?", help: SCALE_HELP, required: true }] }; go("tplEdit"); };
+  main.querySelector(".s-list").onclick = async (e) => {
+    const b = e.target.closest("button[data-a]"); if (!b) return;
+    const t = templates.find((x) => x.id === b.dataset.id);
+    if (b.dataset.a === "edit") { tplEditing = clone(t); go("tplEdit"); }
+    if (b.dataset.a === "dup") { tplEditing = clone(t); delete tplEditing.id; delete tplEditing.createdAt; tplEditing.name += " (복사본)"; go("tplEdit"); }
+    if (b.dataset.a === "del") {
+      if (!(await ask(`'${t.name}' 양식을 삭제할까요?\n이미 만든 설문에는 영향이 없습니다.`, "삭제", true))) return;
+      await Store.deleteTemplate(t.id); await reload(); viewTemplates(); toast("삭제했습니다");
+    }
+  };
+}
+
+function viewTplEdit() {
+  if (!tplEditing) return go("templates");
+  qTarget = tplEditing;
+  const t = tplEditing;
+  main.innerHTML = `
+    <div class="page-title"><h1>${t.id ? "양식 수정" : "새 양식"}</h1></div>
+    <div class="card">
+      <label class="field"><span>양식 이름 (프로그램명 기본값)</span><input type="text" id="tName" value="${esc(t.name)}" placeholder="예: 취업캠프, 면접 특강"></label>
+      <label class="field"><span>기본 안내 문구</span><textarea id="tIntro" rows="3">${esc(t.intro || "")}</textarea></label>
+    </div>
+    <div class="card"><h2>문항</h2><div id="qbBox"></div></div>
+    <div class="row" style="justify-content:flex-end">
+      <button class="btn" id="tCancel">취소</button>
+      <button class="btn primary" id="tSave">양식 저장</button>
+    </div>`;
+  renderQB();
+  $("#tName").oninput = (e) => (t.name = e.target.value);
+  $("#tIntro").oninput = (e) => (t.intro = e.target.value);
+  $("#tCancel").onclick = () => { tplEditing = null; go("templates"); };
+  $("#tSave").onclick = async () => {
+    if (!t.name.trim()) return toast("양식 이름을 입력하세요");
+    if (!t.questions.length || t.questions.some((q) => !q.label.trim())) return toast("비어 있는 문항이 있습니다");
+    await Store.saveTemplate(t); await reload(); tplEditing = null; go("templates"); toast("양식을 저장했습니다");
+  };
+}
+
+// =====================================================
+//  QR 만들기 (아무 링크나)
+// =====================================================
+function viewQR() {
+  main.innerHTML = `
+    <div class="page-title"><h1>QR 만들기</h1></div>
+    <p class="muted small" style="margin-top:-8px">광고 없이 바로 만들어집니다. 링크는 서버로 전송되지 않고 이 화면에서만 처리됩니다.</p>
+    <div class="card">
+      <div class="qr-box">
+        <div class="grow" style="min-width:260px">
+          <label class="field"><span>링크 (URL 또는 문구)</span><input type="url" id="qUrl" placeholder="https://..." value="https://blog.naver.com/gritmindlab"></label>
+          <label class="field"><span>QR 아래 문구 (선택)</span><input type="text" id="qCap" placeholder="예: 그릿마인드랩 블로그"></label>
+          <label class="field"><span>크기</span>
+            <select id="qSize"><option value="512">512px (카톡, 웹용)</option><option value="1024" selected>1024px (PPT, 인쇄용)</option><option value="2048">2048px (현수막, 대형 인쇄)</option></select>
+          </label>
+          <button class="btn primary" id="qDown">PNG 다운로드</button>
+          <button class="btn" id="qCopyImg">이미지 복사</button>
+        </div>
+        <div class="qr-canvas" id="qOut"></div>
+      </div>
+    </div>`;
+  const draw = () => {
+    const url = $("#qUrl").value.trim(), el = $("#qOut");
+    el.innerHTML = url ? "" : '<div class="muted small" style="width:240px;height:240px;display:grid;place-items:center">링크를 입력하세요</div>';
+    if (url) el.appendChild(qrImage(url, 240, $("#qCap").value.trim()));
+  };
+  $("#qUrl").oninput = $("#qCap").oninput = draw;
+  draw();
+  const big = () => qrImage($("#qUrl").value.trim(), +$("#qSize").value, $("#qCap").value.trim());
+  $("#qDown").onclick = () => { if (!$("#qUrl").value.trim()) return toast("링크를 입력하세요"); downloadCanvas(big(), $("#qCap").value.trim() || "QR코드"); };
+  $("#qCopyImg").onclick = () => {
+    if (!$("#qUrl").value.trim()) return toast("링크를 입력하세요");
+    big().toBlob(async (blob) => {
+      try { await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]); toast("이미지를 복사했습니다. PPT에 붙여넣기 하세요"); }
+      catch (e) { toast("이 브라우저에서는 복사가 안 됩니다. 다운로드를 이용하세요"); }
+    });
+  };
+}
+</script>
+</body>
+</html>
