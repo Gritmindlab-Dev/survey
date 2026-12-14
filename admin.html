@@ -7,6 +7,7 @@
 <meta name="claude:search" content="교육 프로그램 만족도조사 관리자 화면. 고등학교, 대학교, 기관별로 설문을 만들고 시작일과 일수로 강의 일차를 자동 생성하며, 링크와 QR코드를 받고 일차별 결과와 소감을 확인한다. 광고 없는 QR코드 생성기 포함.">
 <link rel="stylesheet" href="style.css">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 </head>
 <body>
 <div class="adm-top"><div class="inner">
@@ -25,6 +26,7 @@
 
 <script src="config.js"></script>
 <script src="common.js"></script>
+<script src="report.js"></script>
 <script>
 const { ask, Store, esc, uid, clone, ORG_TYPES, DEFAULT_IDENTITY, QTYPES, SCALE_HELP, makeSessions, surveyTitle, toast } = GML;
 const $ = (s, r = document) => r.querySelector(s);
@@ -99,7 +101,7 @@ document.getElementById("tabs").onclick = (e) => {
 };
 function go(v) {
   view = v;
-  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.v === (v === "tplEdit" ? "templates" : v)));
+  document.querySelectorAll("#tabs button").forEach((b) => b.classList.toggle("on", b.dataset.v === (v === "tplEdit" ? "templates" : v === "report" ? "results" : v)));
   render();
   window.scrollTo(0, 0);
 }
@@ -107,7 +109,7 @@ async function reload() {
   [surveys, templates] = await Promise.all([Store.listSurveys(), Store.listTemplates()]);
 }
 function render() {
-  ({ list: viewList, edit: viewEdit, results: viewResults, templates: viewTemplates, tplEdit: viewTplEdit, qr: viewQR })[view]();
+  ({ list: viewList, edit: viewEdit, results: viewResults, report: viewReport, templates: viewTemplates, tplEdit: viewTplEdit, qr: viewQR })[view]();
 }
 
 // ---------------- 로그인 ----------------
@@ -271,7 +273,7 @@ function viewEdit() {
           <select id="tplSel">${templates.map((t) => `<option value="${t.id}" ${t.id === e.templateId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}<option value="" ${!e.templateId ? "selected" : ""}>직접 구성</option></select>
         </label>
         <label class="field"><span>프로그램명 (설문 제목에 들어감)</span><input type="text" data-f="programName" value="${esc(e.programName)}" placeholder="예: NCS 문제풀이 캠프"></label>
-        <label class="field"><span>담당 강사 (선택, 관리용)</span><input type="text" data-f="instructor" value="${esc(e.instructor)}" placeholder="예: 김규비"></label>
+        <label class="field"><span>대표 강사 (일차별 강사 기본값)</span><input type="text" data-f="instructor" value="${esc(e.instructor)}" placeholder="예: 김규비"></label>
       </div>
       <p class="small muted" style="margin:-4px 0 12px">설문 제목 미리보기: <b id="titlePrev">${esc(surveyTitle(e))}</b></p>
       <label class="field"><span>안내 문구</span><textarea data-f="intro" rows="3">${esc(e.intro)}</textarea></label>
@@ -291,7 +293,7 @@ function viewEdit() {
       </div>
       <div id="sessBox"></div>
       <button class="btn small" id="sessAdd">+ 일차 직접 추가</button>
-      <p class="small muted">일차를 비워두면 설문에서 '강의 일차' 질문이 빠집니다 (1회성 특강 등).</p>
+      <p class="small muted">일차마다 강사를 적어두면 결과보고서의 강사별 만족도가 자동으로 나옵니다. 일차를 비워두면 설문에서 '강의 일차' 질문이 빠집니다 (1회성 특강 등).</p>
     </div>
 
     <div class="card">
@@ -337,7 +339,7 @@ function viewEdit() {
     const list = makeSessions($("#gStart").value, +$("#gDays").value, $("#gSkip").checked);
     if (!list.length) return toast("시작일과 일수를 확인하세요");
     if (e.sessions.length && !(await ask("기존 일차를 새로 만든 일차로 바꿀까요?", "바꾸기"))) return;
-    e.sessions = list; renderSessions(); toast(`${list.length}개 일차를 만들었습니다`);
+    list.forEach((d) => (d.instructor = e.instructor || "")); e.sessions = list; renderSessions(); toast(`${list.length}개 일차를 만들었습니다`);
   };
   $("#sessAdd").onclick = () => { e.sessions.push({ id: uid("d"), label: `${e.sessions.length + 1}일차 - ` }); renderSessions(); };
   $("#idAdd").onclick = () => { e.identity.push({ label: "", placeholder: "", required: false }); renderIdentity(); };
@@ -357,11 +359,12 @@ function renderSessions() {
   const box = $("#sessBox"), e = editing;
   box.innerHTML = e.sessions.map((d, i) => `
     <div class="mini-row">
-      <input type="text" value="${esc(d.label)}" data-si="${i}">
+      <input type="text" value="${esc(d.label)}" data-si="${i}" data-k="label" style="flex:2">
+      <input type="text" value="${esc(d.instructor || "")}" data-si="${i}" data-k="instructor" placeholder="강사" style="flex:1">
       <button class="btn small ghost" data-sup="${i}" title="위로">↑</button>
       <button class="btn small ghost danger" data-sdel="${i}" title="삭제">✕</button>
     </div>`).join("") || `<p class="small muted">아직 일차가 없습니다.</p>`;
-  box.oninput = (ev) => { const i = ev.target.dataset.si; if (i != null) e.sessions[i].label = ev.target.value; };
+  box.oninput = (ev) => { const i = ev.target.dataset.si; if (i != null) e.sessions[i][ev.target.dataset.k] = ev.target.value; };
   box.onclick = (ev) => {
     const d = ev.target.dataset;
     if (d.sdel != null) { e.sessions.splice(+d.sdel, 1); renderSessions(); }
@@ -474,12 +477,13 @@ async function viewResults() {
   if (!resultId || !surveys.find((s) => s.id === resultId)) resultId = surveys[0].id;
   const s = surveys.find((x) => x.id === resultId);
   main.innerHTML = `
-    <div class="page-title"><h1>결과 보기</h1></div>
+    <div class="page-title"><h1>결과 보기</h1><button class="btn primary" id="toReport">결과보고서 만들기</button></div>
     <div class="card" style="padding:14px 16px">
       <select id="rSel">${surveys.map((x) => `<option value="${x.id}" ${x.id === resultId ? "selected" : ""}>[${ORG_TYPES[x.orgType]}] ${esc(surveyTitle(x))}</option>`).join("")}</select>
     </div>
     <div id="rBody"><div class="empty">불러오는 중…</div></div>`;
   $("#rSel").onchange = (e) => { resultId = e.target.value; resultDay = "all"; viewResults(); };
+  $("#toReport").onclick = () => go("report");
   try { responses = await Store.listResponses(resultId); }
   catch (e) { $("#rBody").innerHTML = `<div class="card">응답을 불러오지 못했습니다: ${esc(e.message)}</div>`; return; }
   renderResultBody(s);
@@ -542,7 +546,7 @@ function renderResultBody(s) {
 
     <div class="card">
       <div class="row" style="margin-bottom:12px"><h2 style="margin:0" class="grow">전체 응답</h2>
-        <button class="btn small primary" id="csv">엑셀(CSV) 다운로드</button>
+        <button class="btn small" id="csv">엑셀(CSV) 다운로드</button>
       </div>
       ${rs.length ? `<div class="tbl-wrap"><table class="tbl">
         <tr><th>제출시각</th>${idLabels.map((l) => `<th>${esc(l)}</th>`).join("")}${sessions.length ? "<th>강의 일차</th>" : ""}${s.questions.map((q, i) => `<th title="${esc(q.label)}">${i + 1}</th>`).join("")}<th></th></tr>
@@ -577,6 +581,71 @@ function downloadCSV(s, rs) {
   a.href = URL.createObjectURL(blob);
   a.download = `${surveyTitle(s)}${resultDay !== "all" ? "_" + resultDay.split(" - ")[0] : ""}.csv`;
   document.body.appendChild(a); a.click(); a.remove();
+}
+
+// =====================================================
+//  결과보고서 (Ⅲ. 프로그램 만족도 조사)
+// =====================================================
+async function viewReport() {
+  const s = surveys.find((x) => x.id === resultId);
+  if (!s) return go("results");
+  main.innerHTML = `<div class="page-title"><h1>결과보고서</h1><button class="btn" id="rpBack">← 결과 보기</button></div><div class="empty">불러오는 중…</div>`;
+  try { responses = await Store.listResponses(s.id); } catch (e) { main.innerHTML = `<div class="card">응답을 불러오지 못했습니다: ${esc(e.message)}</div>`; return; }
+  const work = clone(s);
+  const draw = () => {
+    const m = GMLReport.build(work, responses);
+    $("#rpPrev").innerHTML = GMLReport.renderHtml(m);
+    $("#rpWarn").textContent = m.missingAttendance ? `출석 인원이 비어 있는 일차가 ${m.missingAttendance}개 있어요. 총 참여인원(누적)에 반영되지 않습니다.` : "";
+  };
+  const defGrade = GMLReport.build(work, responses).grade;
+  main.innerHTML = `
+    <div class="page-title"><h1>결과보고서</h1><button class="btn" id="rpBack">← 결과 보기</button></div>
+    <div class="card">
+      <h2>${esc(surveyTitle(s))}</h2>
+      <p class="small muted" style="margin-top:-6px">출석 인원과 강사만 확인하면 보고서의 'Ⅲ. 프로그램 만족도 조사' 부분이 완성됩니다. 입력한 값은 [저장]하면 다음에도 남아요.</p>
+      <div class="grid2" style="grid-template-columns:160px 1fr">
+        <label class="field"><span>대상 학년</span><input type="text" id="rpGrade" value="${esc(work.reportGrade ?? defGrade)}" placeholder="예: 2"></label>
+      </div>
+      ${(work.sessions || []).length ? `<div class="tbl-wrap" style="max-height:none"><table class="tbl">
+        <tr><th>일차</th><th>강사</th><th>출석 인원(명)</th><th class="n">조사 인원</th></tr>
+        ${work.sessions.map((d, i) => `<tr><td>${esc(d.label)}</td>
+          <td><input type="text" data-ri="${i}" data-k="instructor" value="${esc(d.instructor || work.instructor || "")}" style="padding:6px 8px"></td>
+          <td><input type="number" min="0" data-ri="${i}" data-k="attendance" value="${d.attendance ?? ""}" style="padding:6px 8px;width:110px"></td>
+          <td class="n">${responses.filter((r) => r.session === d.label).length}</td></tr>`).join("")}
+      </table></div>` : ""}
+      <p class="small" id="rpWarn" style="color:var(--danger);min-height:18px"></p>
+      <div class="row">
+        <button class="btn" id="rpSave">저장</button>
+        <button class="btn primary" id="rpHwpx">한글(HWPX) 내려받기</button>
+        <span class="small muted" id="rpStatus"></span>
+      </div>
+    </div>
+    <div class="card rp-wrap" id="rpPrev"></div>`;
+  draw();
+  $("#rpBack").onclick = () => go("results");
+  $("#rpGrade").oninput = (e) => { work.reportGrade = e.target.value; draw(); };
+  main.querySelector(".tbl") && (main.querySelector(".tbl").oninput = (e) => {
+    const i = e.target.dataset.ri; if (i == null) return;
+    const k = e.target.dataset.k;
+    work.sessions[i][k] = k === "attendance" ? (e.target.value === "" ? null : +e.target.value) : e.target.value;
+    draw();
+  });
+  $("#rpSave").onclick = async () => {
+    const s2 = surveys.find((x) => x.id === s.id);
+    s2.sessions = work.sessions; s2.reportGrade = work.reportGrade ?? defGrade;
+    await Store.saveSurvey(s2); toast("저장했습니다");
+  };
+  $("#rpHwpx").onclick = async () => {
+    const st = $("#rpStatus"); st.textContent = "한글 파일을 만드는 중…";
+    try {
+      const blob = await GMLReport.buildHwpx(GMLReport.build(work, responses));
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `${surveyTitle(s)}_결과보고서.hwpx`;
+      document.body.appendChild(a); a.click(); a.remove();
+      st.textContent = "내려받았습니다. 한글에서 열어 보고서에 붙여넣으세요.";
+    } catch (e) { console.error(e); st.textContent = "만들지 못했어요: " + e.message; }
+  };
 }
 
 // =====================================================
